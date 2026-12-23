@@ -1,0 +1,60 @@
+"""COURTSIDE AI reusable backend functions."""
+from __future__ import annotations
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+
+def market_assessment(model_probability: Optional[float], decimal_odds: float,
+                      min_probability_edge: float = 0.03,
+                      min_expected_roi: float = 0.02) -> dict:
+    if not 1.0 < decimal_odds:
+        raise ValueError("decimal_odds must be greater than 1.0")
+    if model_probability is None or not 0.0 < model_probability < 1.0:
+        return {
+            "recommendation": "NO BET",
+            "reason": "No validated model probability available",
+            "implied_probability": 1.0 / decimal_odds,
+            "probability_edge": None,
+            "expected_roi": None,
+        }
+    implied = 1.0 / decimal_odds
+    edge = model_probability - implied
+    roi = model_probability * decimal_odds - 1.0
+    qualifies = edge >= min_probability_edge and roi >= min_expected_roi
+    return {
+        "recommendation": "VALUE CANDIDATE" if qualifies else "NO BET",
+        "reason": "Both edge and expected-return thresholds passed"
+                 if qualifies else "Value thresholds not met",
+        "implied_probability": implied,
+        "probability_edge": edge,
+        "expected_roi": roi,
+    }
+
+
+def initialize_database(path: str | Path) -> None:
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        db.executescript("""
+        CREATE TABLE IF NOT EXISTS bet_slips (
+          slip_id TEXT PRIMARY KEY, label TEXT NOT NULL, bookmaker TEXT NOT NULL,
+          created_at_utc TEXT NOT NULL, stake REAL,
+          status TEXT NOT NULL DEFAULT 'Pending', notes TEXT
+        );
+        CREATE TABLE IF NOT EXISTS bet_legs (
+          leg_id INTEGER PRIMARY KEY AUTOINCREMENT, slip_id TEXT NOT NULL,
+          event_id TEXT, away_team TEXT NOT NULL, home_team TEXT NOT NULL,
+          market TEXT NOT NULL, selection TEXT NOT NULL, line REAL,
+          decimal_odds REAL NOT NULL CHECK(decimal_odds>1), model_probability REAL,
+          result TEXT NOT NULL DEFAULT 'Pending', final_away_score INTEGER,
+          final_home_score INTEGER, created_at_utc TEXT NOT NULL,
+          FOREIGN KEY(slip_id) REFERENCES bet_slips(slip_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_bet_slips_status ON bet_slips(status);
+        CREATE INDEX IF NOT EXISTS idx_bet_legs_slip ON bet_legs(slip_id);
+        """)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
