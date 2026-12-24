@@ -12,25 +12,15 @@ def market_assessment(model_probability: Optional[float], decimal_odds: float,
     if not 1.0 < decimal_odds:
         raise ValueError("decimal_odds must be greater than 1.0")
     if model_probability is None or not 0.0 < model_probability < 1.0:
-        return {
-            "recommendation": "NO BET",
-            "reason": "No validated model probability available",
-            "implied_probability": 1.0 / decimal_odds,
-            "probability_edge": None,
-            "expected_roi": None,
-        }
+        return {"recommendation": "NO BET", "reason": "No validated model probability available",
+                "implied_probability": 1.0 / decimal_odds, "probability_edge": None, "expected_roi": None}
     implied = 1.0 / decimal_odds
     edge = model_probability - implied
     roi = model_probability * decimal_odds - 1.0
     qualifies = edge >= min_probability_edge and roi >= min_expected_roi
-    return {
-        "recommendation": "VALUE CANDIDATE" if qualifies else "NO BET",
-        "reason": "Both edge and expected-return thresholds passed"
-                 if qualifies else "Value thresholds not met",
-        "implied_probability": implied,
-        "probability_edge": edge,
-        "expected_roi": roi,
-    }
+    return {"recommendation": "VALUE CANDIDATE" if qualifies else "NO BET",
+            "reason": "Both edge and expected-return thresholds passed" if qualifies else "Value thresholds not met",
+            "implied_probability": implied, "probability_edge": edge, "expected_roi": roi}
 
 
 def initialize_database(path: str | Path) -> None:
@@ -53,6 +43,18 @@ def initialize_database(path: str | Path) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_bet_slips_status ON bet_slips(status);
         CREATE INDEX IF NOT EXISTS idx_bet_legs_slip ON bet_legs(slip_id);
+        CREATE TABLE IF NOT EXISTS schedule_games (
+          event_id TEXT PRIMARY KEY, game_date_sast TEXT NOT NULL,
+          tipoff_utc TEXT, away_team TEXT NOT NULL, home_team TEXT NOT NULL,
+          away_code TEXT, home_code TEXT, status TEXT, raw_status INTEGER,
+          away_score INTEGER, home_score INTEGER, season TEXT,
+          source_updated_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_schedule_date ON schedule_games(game_date_sast);
+        CREATE TABLE IF NOT EXISTS data_sync (
+          data_key TEXT PRIMARY KEY, last_success_utc TEXT NOT NULL,
+          source TEXT, record_count INTEGER
+        );
         """)
 
 

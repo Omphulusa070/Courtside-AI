@@ -1,55 +1,21 @@
-# COURTSIDE AI — Online test build
+# COURTSIDE AI
 
-## Run locally
-1. Install Python 3.10 or newer.
-2. Open a terminal in this folder.
-3. Run:
-   ```bash
-   pip install -r requirements.txt
-   streamlit run courtside_ai_fixed.py
-   ```
+Streamlit NBA dashboard with a 30-day fixture calendar, persistent SQLite schedule cache, live scoreboard, configurable bookmaker totals feed, and saved betslip history.
 
-## Deploy online with Streamlit Community Cloud
-1. Create a GitHub repository and upload all four files:
-   - `courtside_ai_fixed.py`
-   - `courtside_backend.py`
-   - `requirements.txt`
-   - `README.md`
-2. In Streamlit Community Cloud, choose **Deploy an app**, select the repository,
-   branch, and `courtside_ai_fixed.py`.
-3. Deploy. The dashboard uses South African time (`Africa/Johannesburg`).
+## Run / deploy
+- Main file: `courtside_ai_fixed.py`
+- Backend: `courtside_backend.py`
+- Dependencies: `requirements.txt`
+- Streamlit Community Cloud: deploy the repository and select `courtside_ai_fixed.py`.
 
-## Refresh behavior
-- UI clock and page refresh: every 1 second.
-- NBA scoreboard HTTP request: cached for 15 seconds.
-- Odds provider HTTP request: cached for 30 seconds.
-This is deliberate: refreshing a browser every second must not send an API
-request every second or risk provider rate limits.
+## Schedule cache
+The app fetches the NBA CDN season schedule and stores the next 30 days in `courtside_ai.db`. It refreshes automatically at most every 6 hours, or when the user presses **Refresh NBA schedule now**. Cached fixtures remain available if the source is temporarily unavailable. The calendar displays tip-off in South African Standard Time (Africa/Johannesburg).
 
-## Betway odds connection
-The app does not scrape Betway or bypass login/region controls. It expects a
-third-party odds provider that is licensed/authorized to distribute Betway
-markets and provides an API compatible with the adapter in the app.
+## Persistence warning
+SQLite works for testing, but Streamlit Community Cloud's local filesystem may reset or be ephemeral across restarts/redeployments. For durable multi-device betting history and schedule cache, connect a persistent hosted database (for example PostgreSQL) before relying on it long-term.
 
-Set these in Streamlit **App settings → Secrets**:
-```toml
-ODDS_API_URL = "https://your-provider.example/nba/odds"
-ODDS_API_KEY = "your-provider-key"
-```
-The provider must accept query parameters `apiKey`, `bookmakers=betway`,
-`markets=totals` and return an Odds-API-style JSON payload with
-`events[].bookmakers[].markets[].outcomes[]`, including outcome `name`,
-`price`, and `point`. Provider formats vary; the adapter may need adjustment
-to match your chosen provider. Without credentials the odds panel reports
-that it is not configured; it will not invent prices or lines.
+## Odds provider
+Set `ODDS_API_URL` and `ODDS_API_KEY` in Streamlit Secrets only when using a provider whose response matches the adapter's expected events/bookmakers/markets/outcomes schema and supports Betway totals. This is not a direct Betway API integration.
 
 ## Model status
-The prediction engine intentionally remains disabled until the validated Ridge
-model and its historical feature pipeline are integrated and tested. The
-calculator in the Market Decision tab is explicitly illustrative and does not
-claim to be a Courtside prediction.
-
-## Persistence note
-SQLite is suitable for a simple test deployment, but some free cloud hosts use
-ephemeral filesystems. For durable betslip storage after redeploys, connect a
-managed persistent database (for example PostgreSQL) before production use.
+The validated historical Ridge prediction engine is not included in this online build. The market calculator is illustrative and the app must not be treated as issuing validated betting picks yet.
