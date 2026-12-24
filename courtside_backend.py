@@ -1,4 +1,4 @@
-"""COURTSIDE AI reusable backend functions."""
+"""COURTSIDE AI reusable backend functions and safe SQLite schema migrations."""
 from __future__ import annotations
 import sqlite3
 from datetime import datetime, timezone
@@ -24,8 +24,16 @@ def market_assessment(model_probability: Optional[float], decimal_odds: float,
 
 
 def initialize_database(path: str | Path) -> None:
-    with sqlite3.connect(path) as db:
+    """Create all current tables on both fresh and pre-existing databases.
+
+    CREATE TABLE IF NOT EXISTS is intentionally run on every startup, so an
+    existing SQLite database receives missing model tables without losing data.
+    """
+    db_path = Path(path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path, timeout=30) as db:
         db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA journal_mode=WAL")
         db.executescript("""
         CREATE TABLE IF NOT EXISTS bet_slips (
           slip_id TEXT PRIMARY KEY, label TEXT NOT NULL, bookmaker TEXT NOT NULL,
@@ -67,6 +75,12 @@ def initialize_database(path: str | Path) -> None:
           fingerprint TEXT PRIMARY KEY, slip_id TEXT NOT NULL, created_at_utc TEXT NOT NULL
         );
         """)
+        # Fail early with a readable schema check instead of crashing later.
+        required = {"historical_games", "generated_slips", "schedule_games", "data_sync", "bet_slips", "bet_legs"}
+        actual = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        missing = sorted(required - actual)
+        if missing:
+            raise RuntimeError("Database initialisation failed; missing tables: " + ", ".join(missing))
 
 
 def utc_now() -> str:
