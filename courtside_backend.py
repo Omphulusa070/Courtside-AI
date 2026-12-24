@@ -55,6 +55,17 @@ def initialize_database(path: str | Path) -> None:
           data_key TEXT PRIMARY KEY, last_success_utc TEXT NOT NULL,
           source TEXT, record_count INTEGER
         );
+        CREATE TABLE IF NOT EXISTS historical_games (
+          event_id TEXT PRIMARY KEY, start_utc TEXT NOT NULL, season TEXT, stage TEXT,
+          home_id INTEGER NOT NULL, away_id INTEGER NOT NULL,
+          home_team TEXT NOT NULL, away_team TEXT NOT NULL,
+          home_score REAL NOT NULL, away_score REAL NOT NULL,
+          source_updated_utc TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_historical_start ON historical_games(start_utc);
+        CREATE TABLE IF NOT EXISTS generated_slips (
+          fingerprint TEXT PRIMARY KEY, slip_id TEXT NOT NULL, created_at_utc TEXT NOT NULL
+        );
         """)
 
 

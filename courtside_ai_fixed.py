@@ -1,11 +1,14 @@
 """COURTSIDE AI — NBA data powered by SportAPI.ai."""
 from __future__ import annotations
-import os, sqlite3, uuid
+import os, sqlite3, uuid, hashlib, math
 from datetime import datetime, timezone, timedelta, date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 import pandas as pd
 import requests
+import numpy as np
+from sklearn.linear_model import Ridge
+from sklearn.metrics import mean_squared_error
 import streamlit as st
 from streamlit_autorefresh import st_autorefresh
 from courtside_backend import initialize_database, market_assessment, utc_now
@@ -16,6 +19,9 @@ SAST = ZoneInfo("Africa/Johannesburg")
 API_BASE = "https://sportapi.ai/api"
 REQUEST_TIMEOUT = 20
 SCHEDULE_REFRESH_HOURS = 6
+HISTORY_REFRESH_HOURS = 24
+MODEL_LOOKBACK_DAYS = 730
+ODDS_API_URL = "https://api.the-odds-api.com/v4/sports/basketball_nba/odds"
 
 st.set_page_config(page_title="COURTSIDE AI", page_icon="🏀", layout="wide")
 initialize_database(DB_PATH)
@@ -151,21 +157,25 @@ def fetch_scoreboard():
         return [], f"Live data unavailable: {error}", utc_now()
 
 
-@st.cache_data(ttl=60, show_spinner=False)
+@st.cache_data(ttl=300, show_spinner=False)
 def fetch_betway_totals():
-    url, key = secret_value("ODDS_API_URL"), secret_value("ODDS_API_KEY")
-    if not url or not key:
-        return [], "Odds API not configured.", ""
+    key = secret_value("ODDS_API_KEY")
+    if not key:
+        return [], "The Odds API key is missing. Add ODDS_API_KEY to Streamlit Secrets.", ""
     try:
-        response = requests.get(url, params={"apiKey": key, "bookmakers": "betway", "markets": "totals"}, timeout=REQUEST_TIMEOUT)
+        response = requests.get(ODDS_API_URL, headers={"Accept": "application/json"},
+            params={"apiKey": key, "regions": "uk", "markets": "totals", "oddsFormat": "decimal"}, timeout=REQUEST_TIMEOUT)
         response.raise_for_status()
         payload = response.json()
-        events = payload if isinstance(payload, list) else payload.get("events", [])
+        if not isinstance(payload, list):
+            raise ValueError("Unexpected odds response format.")
         rows = []
-        for event in events:
+        betway_events = 0
+        for event in payload:
             for bookmaker in event.get("bookmakers", []):
                 if str(bookmaker.get("key", "")).lower() != "betway":
                     continue
+                betway_events += 1
                 for market in bookmaker.get("markets", []):
                     if market.get("key") != "totals":
                         continue
@@ -176,10 +186,209 @@ def fetch_betway_totals():
                             continue
                         if outcome.get("name") not in ["Over", "Under"]:
                             continue
-                        rows.append({"event_id": str(event.get("id", "")), "away": event.get("away_team", ""), "home": event.get("home_team", ""), "selection": outcome["name"], "line": line, "decimal_odds": price, "bookmaker": "Betway"})
-        return rows, f"{len(rows)} odds selections retrieved.", utc_now()
+                        rows.append({"event_id": str(event.get("id", "")), "away": event.get("away_team", ""),
+                            "home": event.get("home_team", ""), "selection": outcome["name"], "line": line,
+                            "decimal_odds": price, "bookmaker": "Betway", "commence_time": event.get("commence_time", "")})
+        if not rows:
+            return [], "Odds API connected, but Betway has no NBA totals markets in the UK region right now.", utc_now()
+        return rows, f"Betway totals retrieved for {betway_events} game(s): {len(rows)} selections.", utc_now()
+    except requests.HTTPError as error:
+        detail = error.response.text[:300] if error.response is not None else str(error)
+        return [], f"Odds API HTTP error: {detail}", utc_now()
     except (requests.RequestException, ValueError, TypeError) as error:
         return [], f"Odds provider error: {error}", utc_now()
+
+
+def _history_is_stale() -> bool:
+    with connect_db() as db:
+        row = db.execute("SELECT last_success_utc FROM data_sync WHERE data_key='nba_history'").fetchone()
+        attempt = db.execute("SELECT last_success_utc FROM data_sync WHERE data_key='nba_history_attempt'").fetchone()
+        count = db.execute("SELECT COUNT(*) FROM historical_games").fetchone()[0]
+    if count >= 150 and row:
+        try:
+            stamp = datetime.fromisoformat(row[0])
+            if stamp.tzinfo is None:
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            return datetime.now(timezone.utc) - stamp >= timedelta(hours=HISTORY_REFRESH_HOURS)
+        except ValueError:
+            return True
+    if attempt:
+        try:
+            last_attempt = datetime.fromisoformat(attempt[0])
+            if last_attempt.tzinfo is None:
+                last_attempt = last_attempt.replace(tzinfo=timezone.utc)
+            if datetime.now(timezone.utc) - last_attempt < timedelta(hours=6):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def sync_historical_games(force: bool = False):
+    cutoff = (now_sast_dt().date() - timedelta(days=MODEL_LOOKBACK_DAYS)).isoformat()
+    if not force and not _history_is_stale():
+        with connect_db() as db:
+            count = db.execute("SELECT COUNT(*) FROM historical_games WHERE substr(start_utc,1,10)>=?", (cutoff,)).fetchone()[0]
+            stamp = db.execute("SELECT last_success_utc FROM data_sync WHERE data_key='nba_history'").fetchone()
+        return count, "Using saved historical NBA results.", stamp[0] if stamp else ""
+    try:
+        league = api_get("/basketball/leagues/nba").get("data", {})
+        teams = league.get("teams", [])
+        if not teams:
+            raise ValueError("SportAPI did not return NBA team IDs.")
+        collected = {}
+        failures = []
+        for team in teams:
+            team_id = team.get("id")
+            if not team_id:
+                continue
+            try:
+                result = api_get(f"/basketball/teams/{team_id}/games", {"league": "nba", "limit": 200})
+                for game in result.get("data", []):
+                    home, away = game.get("home") or {}, game.get("away") or {}
+                    if str(game.get("status", "")).upper() not in {"FT", "AOT"}:
+                        continue
+                    if game.get("stage") not in {"regular", "playoffs", None}:
+                        continue
+                    if not game.get("start") or home.get("score") is None or away.get("score") is None:
+                        continue
+                    try:
+                        tip = datetime.fromisoformat(game["start"].replace("Z", "+00:00"))
+                        hs, aws = float(home["score"]), float(away["score"])
+                        hid, aid = int(home["id"]), int(away["id"])
+                    except (ValueError, TypeError, KeyError):
+                        continue
+                    if tip.date().isoformat() < cutoff:
+                        continue
+                    collected[str(game.get("id"))] = {"event_id": str(game.get("id")), "start_utc": tip.astimezone(timezone.utc).isoformat(),
+                        "season": str(game.get("season") or ""), "stage": str(game.get("stage") or "regular"),
+                        "home_id": hid, "away_id": aid, "home_team": home.get("name", "Unknown"),
+                        "away_team": away.get("name", "Unknown"), "home_score": hs, "away_score": aws}
+            except (requests.RequestException, ValueError, TypeError) as error:
+                failures.append(f"{team.get('name', team_id)}: {error}")
+        if len(collected) < 150:
+            raise ValueError(f"Only {len(collected)} historical games retrieved; at least 150 are required. " + "; ".join(failures[:3]))
+        stamp = utc_now()
+        with connect_db() as db:
+            db.executemany("""INSERT INTO historical_games(event_id,start_utc,season,stage,home_id,away_id,home_team,away_team,home_score,away_score,source_updated_utc)
+                VALUES(:event_id,:start_utc,:season,:stage,:home_id,:away_id,:home_team,:away_team,:home_score,:away_score,:source_updated_utc)
+                ON CONFLICT(event_id) DO UPDATE SET start_utc=excluded.start_utc,season=excluded.season,stage=excluded.stage,home_id=excluded.home_id,away_id=excluded.away_id,home_team=excluded.home_team,away_team=excluded.away_team,home_score=excluded.home_score,away_score=excluded.away_score,source_updated_utc=excluded.source_updated_utc""",
+                [{**g, "source_updated_utc": stamp} for g in collected.values()])
+            db.execute("INSERT INTO data_sync(data_key,last_success_utc,source,record_count) VALUES('nba_history',?,'SportAPI.ai',?) ON CONFLICT(data_key) DO UPDATE SET last_success_utc=excluded.last_success_utc,source=excluded.source,record_count=excluded.record_count", (stamp, len(collected)))
+        note = f"Retrieved {len(collected)} historical NBA games across {len(teams)} teams."
+        if failures:
+            note += f" {len(failures)} team request(s) failed."
+        return len(collected), note, stamp
+    except (requests.RequestException, ValueError, TypeError) as error:
+        with connect_db() as db:
+            count = db.execute("SELECT COUNT(*) FROM historical_games WHERE substr(start_utc,1,10)>=?", (cutoff,)).fetchone()[0]
+            stamp = db.execute("SELECT last_success_utc FROM data_sync WHERE data_key='nba_history'").fetchone()
+            db.execute("INSERT INTO data_sync(data_key,last_success_utc,source,record_count) VALUES('nba_history_attempt',?,'SportAPI.ai',?) ON CONFLICT(data_key) DO UPDATE SET last_success_utc=excluded.last_success_utc,source=excluded.source,record_count=excluded.record_count", (utc_now(), count))
+        return count, f"Historical data error: {error}", stamp[0] if stamp else ""
+
+
+def _build_training_rows(history):
+    histories = {}
+    rows = []
+    for game in history:
+        try:
+            dt = datetime.fromisoformat(game["start_utc"].replace("Z", "+00:00"))
+            hid, aid = int(game["home_id"]), int(game["away_id"])
+            hp, ap = float(game["home_score"]), float(game["away_score"])
+        except (ValueError, TypeError, KeyError):
+            continue
+        hh, ah = histories.get(hid, []), histories.get(aid, [])
+        if len(hh) >= 5 and len(ah) >= 5:
+            hlast, alast = hh[-10:], ah[-10:]
+            hrest = min(10.0, max(0.0, (dt.date() - hlast[-1][0]).days))
+            arest = min(10.0, max(0.0, (dt.date() - alast[-1][0]).days))
+            features = [np.mean([x[1] for x in hlast]), np.mean([x[2] for x in hlast]),
+                        np.mean([x[1] for x in alast]), np.mean([x[2] for x in alast]), hrest, arest]
+            rows.append((dt, features, hp + ap))
+        histories.setdefault(hid, []).append((dt.date(), hp, ap))
+        histories.setdefault(aid, []).append((dt.date(), ap, hp))
+    return rows, histories
+
+
+def train_ridge_model():
+    with connect_db() as db:
+        history = pd.read_sql_query("SELECT * FROM historical_games ORDER BY start_utc", db).to_dict("records")
+    rows, team_history = _build_training_rows(history)
+    if len(rows) < 150:
+        return None, team_history, {"status": f"Not enough history: {len(rows)} training examples (need 150).", "games": len(history), "training_rows": len(rows)}
+    X = np.asarray([r[1] for r in rows], dtype=float)
+    y = np.asarray([r[2] for r in rows], dtype=float)
+    split = max(100, int(len(X) * 0.8))
+    split = min(split, len(X) - 20)
+    validation = Ridge(alpha=12.0).fit(X[:split], y[:split])
+    validation_pred = validation.predict(X[split:])
+    rmse = float(np.sqrt(mean_squared_error(y[split:], validation_pred)))
+    residual_sd = float(np.std(y[split:] - validation_pred, ddof=1))
+    model = Ridge(alpha=12.0).fit(X, y)
+    return (model, residual_sd), team_history, {"status": "Ridge model trained.", "games": len(history), "training_rows": len(rows), "rmse": rmse, "residual_sd": residual_sd, "validation_games": len(y)-split}
+
+
+def _normal_cdf(value):
+    return 0.5 * (1.0 + math.erf(value / math.sqrt(2.0)))
+
+
+def predict_total(model_bundle, team_history, home_id, away_id, tipoff_utc):
+    if not model_bundle:
+        return None
+    hh, ah = team_history.get(int(home_id), []), team_history.get(int(away_id), [])
+    if len(hh) < 5 or len(ah) < 5:
+        return None
+    dt = datetime.fromisoformat(str(tipoff_utc).replace("Z", "+00:00"))
+    hlast, alast = hh[-10:], ah[-10:]
+    hrest = min(10.0, max(0.0, (dt.date() - hlast[-1][0]).days))
+    arest = min(10.0, max(0.0, (dt.date() - alast[-1][0]).days))
+    features = np.asarray([[np.mean([x[1] for x in hlast]), np.mean([x[2] for x in hlast]),
+        np.mean([x[1] for x in alast]), np.mean([x[2] for x in alast]), hrest, arest]], dtype=float)
+    prediction = float(model_bundle[0].predict(features)[0])
+    return max(170.0, min(280.0, prediction))
+
+
+def add_model_probabilities(odds_rows, predictions, model_info):
+    output = []
+    sd = max(8.0, float(model_info.get("residual_sd", 15.0)))
+    for row in odds_rows:
+        key = (_team_key(row.get("away", "")), _team_key(row.get("home", "")))
+        prediction = predictions.get(key)
+        item = dict(row)
+        item["projected_total"] = prediction
+        if prediction is not None:
+            p_over = 1.0 - _normal_cdf((float(row["line"]) - prediction) / sd)
+            probability = p_over if row["selection"] == "Over" else 1.0 - p_over
+            assessment = market_assessment(probability, float(row["decimal_odds"]))
+            item.update({"model_probability": probability, "edge": assessment["probability_edge"],
+                "expected_roi": assessment["expected_roi"], "recommendation": assessment["recommendation"]})
+        else:
+            item.update({"model_probability": None, "edge": None, "expected_roi": None, "recommendation": "NO MODEL DATA"})
+        output.append(item)
+    return output
+
+
+def _team_key(name):
+    return "".join(ch for ch in str(name).lower() if ch.isalnum())
+
+
+def build_game_predictions(schedule_df, model_bundle, team_history):
+    result = {}
+    with connect_db() as db:
+        rows = db.execute("SELECT home_id,away_id,home_team,away_team FROM historical_games").fetchall()
+    team_ids = {}
+    for hid, aid, home_name, away_name in rows:
+        team_ids[_team_key(home_name)] = int(hid)
+        team_ids[_team_key(away_name)] = int(aid)
+    for _, game in schedule_df.iterrows():
+        hid = team_ids.get(_team_key(game.home_team))
+        aid = team_ids.get(_team_key(game.away_team))
+        if hid is None or aid is None:
+            continue
+        total = predict_total(model_bundle, team_history, hid, aid, game.tipoff_utc)
+        if total is not None:
+            result[(_team_key(game.away_team), _team_key(game.home_team))] = total
+    return result
 
 
 def save_slip(label, bookmaker, stake, legs, notes=""):
@@ -214,6 +423,26 @@ with st.spinner("Checking NBA schedule..."):
     schedule_count, schedule_status, schedule_updated = sync_schedule()
 games, scoreboard_status, scoreboard_updated = fetch_scoreboard()
 odds, odds_status, odds_updated = fetch_betway_totals()
+with st.spinner("Loading historical NBA results and training Ridge model..."):
+    history_count, history_status, history_updated = sync_historical_games()
+    model_bundle, team_history, model_info = train_ridge_model()
+schedule_for_model = load_schedule(now_sast_dt().date(), now_sast_dt().date() + timedelta(days=30))
+game_predictions = build_game_predictions(schedule_for_model, model_bundle, team_history) if model_bundle else {}
+modelled_odds = add_model_probabilities(odds, game_predictions, model_info) if model_info else odds
+
+# Automatically save a new slip only when the set of qualifying picks changes.
+qualifying = [x for x in modelled_odds if x.get("recommendation") == "VALUE CANDIDATE" and x.get("model_probability") is not None]
+if qualifying:
+    signature = "|".join(sorted(f"{x['event_id']}:{x['selection']}:{x['line']}:{x['decimal_odds']:.3f}" for x in qualifying))
+    fingerprint = hashlib.sha256(signature.encode()).hexdigest()
+    with connect_db() as db:
+        exists = db.execute("SELECT 1 FROM generated_slips WHERE fingerprint=?", (fingerprint,)).fetchone()
+    if not exists:
+        legs = [{**x, "market": "Full-game total"} for x in qualifying]
+        new_slip = save_slip("AI Auto Betslip", "Betway", None, legs, "Automatically generated from Ridge model value candidates.")
+        with connect_db() as db:
+            db.execute("INSERT OR IGNORE INTO generated_slips(fingerprint,slip_id,created_at_utc) VALUES(?,?,?)", (fingerprint, new_slip, utc_now()))
+
 today = now_sast_dt().date()
 max_day = today + timedelta(days=30)
 
@@ -238,6 +467,7 @@ with st.sidebar:
     st.divider()
     st.caption(f"Live data: {scoreboard_status}")
     st.caption(f"Odds: {odds_status}")
+    st.caption(f"Historical model: {model_info.get('status', 'Unavailable') if model_info else 'Unavailable'}")
 
 if section == "NBA Calendar":
     st.header("NBA Calendar — Next 30 Days")
@@ -259,6 +489,17 @@ if section == "NBA Calendar":
                 c2.markdown(f"**{tip}**")
                 c3.markdown(f"**{game.home_team}**")
                 st.caption(f"{game.status} • Game ID: {game.event_id}")
+                key = (_team_key(game.away_team), _team_key(game.home_team))
+                projection = game_predictions.get(key)
+                if projection is not None:
+                    st.metric("Ridge projected total points", f"{projection:.1f}")
+                game_markets = [x for x in modelled_odds if _team_key(x.get("away")) == key[0] and _team_key(x.get("home")) == key[1]]
+                if game_markets:
+                    st.dataframe(pd.DataFrame([{ "Selection": x["selection"], "Line": x["line"], "Betway odds": x["decimal_odds"],
+                        "Model probability": f"{x['model_probability']:.1%}" if x.get("model_probability") is not None else "N/A",
+                        "Edge": f"{x['edge']:+.1%}" if x.get("edge") is not None else "N/A", "Decision": x["recommendation"]} for x in game_markets]), use_container_width=True, hide_index=True)
+                elif projection is None:
+                    st.caption("Model projection unavailable: not enough recent history for one or both teams.")
     st.divider()
     st.subheader("All Upcoming Fixtures")
     all_games = load_schedule(today, max_day)
@@ -329,10 +570,14 @@ elif section == "Live Dashboard":
 
 elif section == "Betway Over/Under":
     st.header("Betway Over/Under Markets")
-    if odds:
-        st.dataframe(pd.DataFrame(odds), use_container_width=True, hide_index=True)
-        st.info("Confirm market availability and prices with Betway before placing any wager.")
-        selected = st.multiselect("Select outcomes to save", list(range(len(odds))), format_func=lambda i: f"{odds[i]['away']} @ {odds[i]['home']} — {odds[i]['selection']} {odds[i]['line']} @ {odds[i]['decimal_odds']:.2f}")
+    if modelled_odds:
+        display_odds = pd.DataFrame([{ "Away": x["away"], "Home": x["home"], "Selection": x["selection"], "Line": x["line"],
+            "Betway odds": x["decimal_odds"], "Projected total": round(x["projected_total"],1) if x.get("projected_total") is not None else None,
+            "Model probability": f"{x['model_probability']:.1%}" if x.get("model_probability") is not None else "N/A",
+            "Edge": f"{x['edge']:+.1%}" if x.get("edge") is not None else "N/A", "Decision": x["recommendation"]} for x in modelled_odds])
+        st.dataframe(display_odds, use_container_width=True, hide_index=True)
+        st.info("Betway prices shown are from the UK bookmaker feed supplied by The Odds API. Confirm the market and price in your own Betway account before betting.")
+        selected = st.multiselect("Select outcomes to save", list(range(len(modelled_odds))), format_func=lambda i: f"{modelled_odds[i]['away']} @ {modelled_odds[i]['home']} — {modelled_odds[i]['selection']} {modelled_odds[i]['line']} @ {modelled_odds[i]['decimal_odds']:.2f}")
         with st.form("save_provider_slip"):
             label = st.text_input("Betslip name", "NBA totals")
             stake = st.number_input("Stake (optional, ZAR)", min_value=0.0, value=0.0)
@@ -341,22 +586,27 @@ elif section == "Betway Over/Under":
                 if not selected:
                     st.error("Select at least one market.")
                 else:
-                    save_slip(label, "Betway", stake or None, [{**odds[i], "market": "Full-game total", "model_probability": None} for i in selected], notes)
+                    save_slip(label, "Betway", stake or None, [{**modelled_odds[i], "market": "Full-game total"} for i in selected], notes)
                     st.success("Betslip saved. Open Created Betslips.")
     else:
         st.warning(odds_status)
+    st.caption(f"Model status: {model_info.get('status', 'Not trained') if model_info else 'Not trained'}")
 
 elif section == "Market Decision":
-    st.header("Market Decision")
-    st.warning("The validated Ridge prediction engine is not connected yet.")
-    st.caption("Demonstration calculator only. This is not a model prediction.")
-    probability = st.number_input("Example probability (%)", min_value=0.1, max_value=99.9, value=60.0) / 100
-    price = st.number_input("Decimal odds", min_value=1.01, value=1.90, step=0.01)
-    result = market_assessment(probability, price)
-    st.metric("Implied probability", f"{result['implied_probability']:.1%}")
-    st.metric("Probability edge", f"{result['probability_edge']:+.1%}")
-    st.metric("Expected ROI", f"{result['expected_roi']:+.1%}")
-    st.write(result["recommendation"], "—", result["reason"])
+    st.header("Ridge Model — Market Decisions")
+    st.caption("The model compares its estimated probability with the available Betway price. A value candidate is not a guaranteed outcome.")
+    if modelled_odds:
+        decisions = pd.DataFrame([{ "Match": f"{x['away']} @ {x['home']}", "Pick": f"{x['selection']} {x['line']}",
+            "Odds": x["decimal_odds"], "Model probability": f"{x['model_probability']:.1%}" if x.get("model_probability") is not None else "N/A",
+            "Edge": f"{x['edge']:+.1%}" if x.get("edge") is not None else "N/A", "Expected ROI": f"{x['expected_roi']:+.1%}" if x.get("expected_roi") is not None else "N/A",
+            "Decision": x["recommendation"]} for x in modelled_odds])
+        st.dataframe(decisions, use_container_width=True, hide_index=True)
+        st.metric("Qualifying value candidates", len(qualifying))
+    else:
+        st.info("No Betway totals are currently available to assess.")
+    st.write(f"Model status: {model_info.get('status', 'Unavailable') if model_info else 'Unavailable'}")
+    if model_info and model_info.get("rmse") is not None:
+        st.write(f"Chronological validation RMSE: {model_info['rmse']:.2f} points across {model_info['validation_games']} validation games.")
 
 else:
     st.header("Model & Data Status")
@@ -369,4 +619,23 @@ else:
     st.write("Schedule refresh interval: Six hours, with manual refresh available.")
     st.write("Timezone: Africa/Johannesburg (SAST, UTC+2).")
     st.divider()
-    st.warning("The historical Ridge prediction engine is not connected. The application does not yet generate validated AI picks.")
+    st.subheader("Historical Ridge Engine")
+    st.write(f"Historical data: {history_status}")
+    st.write(f"Historical games stored: {history_count}")
+    st.write(f"Model: {model_info.get('status', 'Unavailable') if model_info else 'Unavailable'}")
+    if model_info:
+        st.write(f"Training examples: {model_info.get('training_rows', 0)}")
+        st.write(f"Chronological validation RMSE: {model_info.get('rmse', float('nan')):.2f} points")
+        st.write(f"Games used for validation: {model_info.get('validation_games', 0)}")
+    st.write(f"Fixtures with model projections: {len(game_predictions)}")
+    st.write(f"Betway total selections: {len(modelled_odds)}")
+    st.write(f"Automatic value candidates: {len(qualifying)}")
+    if not model_info or not model_bundle:
+        st.warning("The Ridge engine is not ready yet. Check the historical-data status above; no automatic picks will be created without a trained model.")
+    else:
+        st.success("Ridge engine trained from historical NBA game results. Predictions are estimates, not guarantees.")
+    if st.button("Refresh historical NBA data now"):
+        with st.spinner("Refreshing historical team game data..."):
+            count, message, stamp = sync_historical_games(force=True)
+        st.success(message) if count >= 150 else st.warning(message)
+        st.rerun()
