@@ -456,6 +456,80 @@ def select_betway_total(rtp, betway_rows):
         "rule": None
     }
 
+def build_algorithm_picks(schedule_df, odds_rows, predictions):
+    results = {}
+
+    for _, game in schedule_df.iterrows():
+        away = str(game.away_team)
+        home = str(game.home_team)
+
+        key = (_team_key(away), _team_key(home))
+        rtp = predictions.get(key)
+
+        markets = [
+            row for row in odds_rows
+            if _team_key(row.get("away", "")) == key[0]
+            and _team_key(row.get("home", "")) == key[1]
+        ]
+
+        decision = select_betway_total(rtp, markets)
+
+        results[key] = {
+            **decision,
+            "rtp": rtp,
+            "event_id": str(game.event_id),
+            "away": away,
+            "home": home,
+            "markets": markets
+        }
+
+        record_algorithm_result(results[key])
+
+    return results
+
+
+def record_algorithm_result(pick):
+    available = sorted({
+        (x["selection"], float(x["line"]))
+        for x in pick["markets"]
+    })
+
+    payload = {
+        "event_id": pick["event_id"],
+        "rtp": pick["rtp"],
+        "available": available,
+        "selection": pick["selection"],
+        "line": pick["line"],
+        "rule": pick["rule"],
+        "status": pick["status"]
+    }
+
+    fingerprint = hashlib.sha256(
+        repr(payload).encode("utf-8")
+    ).hexdigest()
+
+    with connect_db() as db:
+        db.execute("""
+            INSERT OR IGNORE INTO algorithm_selections
+            (fingerprint,event_id,away_team,home_team,rtp,
+             available_lines,selection,selected_line,applied_rule,
+             status,algorithm_version,created_at_utc)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+        """, (
+            fingerprint,
+            pick["event_id"],
+            pick["away"],
+            pick["home"],
+            pick["rtp"],
+            repr(available),
+            pick["selection"],
+            pick["line"],
+            pick["rule"],
+            pick["status"],
+            "betway-rtp-rules-v1",
+            utc_now()
+        ))
+
 
 def build_game_predictions(schedule_df, model_bundle, team_history):
     result = {}
