@@ -371,6 +371,91 @@ def add_model_probabilities(odds_rows, predictions, model_info):
 def _team_key(name):
     return "".join(ch for ch in str(name).lower() if ch.isalnum())
 
+def select_betway_total(rtp, betway_rows):
+    if rtp is None:
+        return {
+            "status": "RTP_UNAVAILABLE",
+            "selection": None,
+            "line": None,
+            "rule": None
+        }
+
+    unders = sorted(
+        [float(x["line"]) for x in betway_rows
+         if x["selection"] == "Under"]
+    )
+
+    overs = sorted(
+        [float(x["line"]) for x in betway_rows
+         if x["selection"] == "Over"]
+    )
+
+    if not betway_rows:
+        return {
+            "status": "BETWAY_UNAVAILABLE",
+            "selection": None,
+            "line": None,
+            "rule": None
+        }
+
+    if rtp < 219.5:
+        if unders:
+            return {
+                "status": "PICK",
+                "selection": "Under",
+                "line": max(unders),
+                "rule": "LOW_RTP_HIGHEST_UNDER"
+            }
+
+    else:
+        qualifying_unders = [
+            line for line in unders if line > rtp + 10
+        ]
+
+        if qualifying_unders:
+            return {
+                "status": "PICK",
+                "selection": "Under",
+                "line": min(qualifying_unders),
+                "rule": "UNDER_ABOVE_RTP_PLUS_10"
+            }
+
+        qualifying_overs = [
+            line for line in overs if line < rtp - 10
+        ]
+
+        if qualifying_overs:
+            return {
+                "status": "PICK",
+                "selection": "Over",
+                "line": max(qualifying_overs),
+                "rule": "OVER_BELOW_RTP_MINUS_10"
+            }
+
+        if rtp > 229.5:
+            if overs:
+                return {
+                    "status": "PICK",
+                    "selection": "Over",
+                    "line": min(overs),
+                    "rule": "HIGH_RTP_LOWEST_OVER"
+                }
+
+        elif unders:
+            return {
+                "status": "PICK",
+                "selection": "Under",
+                "line": max(unders),
+                "rule": "DEFAULT_HIGHEST_UNDER"
+            }
+
+    return {
+        "status": "NO_ELIGIBLE_SELECTION",
+        "selection": None,
+        "line": None,
+        "rule": None
+    }
+
 
 def build_game_predictions(schedule_df, model_bundle, team_history):
     result = {}
