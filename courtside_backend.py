@@ -74,6 +74,23 @@ def initialize_database(path: str | Path) -> None:
         CREATE TABLE IF NOT EXISTS generated_slips (
           fingerprint TEXT PRIMARY KEY, slip_id TEXT NOT NULL, created_at_utc TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS algorithm_selections (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    event_id TEXT NOT NULL,
+    away_team TEXT NOT NULL,
+    home_team TEXT NOT NULL,
+    rtp REAL,
+    available_lines TEXT,
+    selection TEXT,
+    selected_line REAL,
+    applied_rule TEXT,
+    status TEXT NOT NULL,
+    algorithm_version TEXT NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_algorithm_event
+ON algorithm_selections(event_id);
         """)
         # Fail early with a readable schema check instead of crashing later.
         required = {"historical_games", "generated_slips", "schedule_games", "data_sync", "bet_slips", "bet_legs"}
