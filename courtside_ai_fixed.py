@@ -584,7 +584,21 @@ games, scoreboard_status, scoreboard_updated = fetch_scoreboard()
 odds, odds_status, odds_updated = fetch_betway_totals()
 with st.spinner("Loading historical NBA results and training Ridge model..."):
     history_count, history_status, history_updated = sync_historical_games()
-    model_bundle, team_history, model_info = train_ridge_model()
+    @st.cache_data(ttl=3600, show_spinner=False)
+def cached_ridge_training(history_count, latest_update):
+    return train_ridge_model()
+
+
+with connect_db() as db:
+    history_signature = db.execute("""
+        SELECT COUNT(*), MAX(source_updated_utc)
+        FROM historical_games
+    """).fetchone()
+
+model_bundle, team_history, model_info = cached_ridge_training(
+    history_signature[0],
+    history_signature[1]
+)
 schedule_for_model = load_schedule(now_sast_dt().date(), now_sast_dt().date() + timedelta(days=30))
 game_predictions = build_game_predictions(schedule_for_model, model_bundle, team_history) if model_bundle else {}
 modelled_odds = add_model_probabilities(odds, game_predictions, model_info) if model_info else odds
